@@ -506,12 +506,15 @@ public final class UdsStorage implements Storage {
 
       long requestedLen = maxLenOpt.isPresent() ? maxLenOpt.getAsLong() : -1L;
       int initialCapacity = computeInitialCapacity(offset, maxLenOpt);
+      int effectiveChunkSize =
+          (requestedLen > 0L) ? (int) Math.min(requestedLen, (long) MAX_READ_CHUNK_BYTES) : 0;
 
       ReadRangeRequest req =
           ReadRangeRequest.newBuilder()
               .setHandle(handle)
               .setOffset(offset)
               .setLength(requestedLen)
+              .setChunkSize(effectiveChunkSize)
               .build();
 
       final SettableApiFuture<byte[]> future = SettableApiFuture.create();
@@ -776,6 +779,10 @@ public final class UdsStorage implements Storage {
 
     private void openStream() {
       long reqLength = (endLimit == Long.MAX_VALUE) ? -1L : (endLimit - position);
+      int effectiveChunkSize =
+          chunkSize > 0
+              ? chunkSize
+              : (reqLength > 0L ? (int) Math.min(reqLength, (long) MAX_READ_CHUNK_BYTES) : 0);
       ReadObjectRequest.Builder reqB =
           ReadObjectRequest.newBuilder()
               .setBucket(blobId.getBucket())
@@ -783,7 +790,7 @@ public final class UdsStorage implements Storage {
               .setOffset(position)
               .setLength(reqLength)
               .setTransport(transport.toProto())
-              .setChunkSize(chunkSize > 0 ? chunkSize : 0);
+              .setChunkSize(effectiveChunkSize);
       if (blobId.getGeneration() != null && blobId.getGeneration() > 0) {
         reqB.setGeneration(blobId.getGeneration());
       }
@@ -852,11 +859,25 @@ public final class UdsStorage implements Storage {
   }
 
   /**
-   * Maximum payload slice per {@code WriteRequest(data)} message ({@code 2 MiB}), matching {@code
-   * --chunk-size 2097152} and staying safely below Tonic's {@code 4 MiB} {@code max_frame_size}
-   * after Protobuf + 5-byte gRPC framing.
+   * Maximum target bytes per {@code ReadChunk} message requested on bounded range reads ({@code 16
+   * MiB} default, within {@code GcsCoreServer}'s {@code 64 MiB} max message size).
    */
-  public static final int WRITE_FRAME_BYTES = 2 * 1024 * 1024;
+  public static final int MAX_READ_CHUNK_BYTES =
+      Integer.getInteger("uds.read.chunk.bytes", 16 * 1024 * 1024);
+
+  /**
+   * Maximum payload slice per {@code WriteRequest(data)} message ({@code 4 MiB} default, matching
+   * {@code Wl6ScaleWriteWorkload.DEFAULT_BUFFER_BYTES} within {@code GcsCoreServer}'s {@code 64
+   * MiB} max message size).
+   */
+  public static final int WRITE_FRAME_BYTES =
+      Integer.getInteger("uds.write.frame.bytes", 4 * 1024 * 1024);
+
+  /**
+   * Default resumable upload chunk size ({@code 16 MiB}) matching Native Java's {@code
+   * BaseStorageWriteChannel._16MiB}.
+   */
+  public static final int DEFAULT_RESUMABLE_CHUNK_BYTES = 16 * 1024 * 1024;
 
   private static final long WRITE_FINALIZE_TIMEOUT_SEC = 300L;
 
@@ -1252,7 +1273,7 @@ public final class UdsStorage implements Storage {
     private final OptionalLong ifGenerationMatch;
     private final SettableApiFuture<BlobInfo> resultFuture = SettableApiFuture.create();
 
-    private int resumableChunkSize = 0;
+    private int resumableChunkSize = DEFAULT_RESUMABLE_CHUNK_BYTES;
     private boolean channelOpen = true;
     private UdsWriteStreamPump pump;
 

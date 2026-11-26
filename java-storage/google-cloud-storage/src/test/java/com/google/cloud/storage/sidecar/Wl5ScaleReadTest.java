@@ -507,9 +507,13 @@ public class Wl5ScaleReadTest {
         responseObserver.onError(Status.NOT_FOUND.asRuntimeException());
         return;
       }
-      if (request.getLength() != expectedChunkBytes) {
+      if (request.getLength() != expectedChunkBytes
+          || request.getChunkSize()
+              != Math.min(expectedChunkBytes, UdsStorage.MAX_READ_CHUNK_BYTES)) {
         responseObserver.onError(
-            Status.INVALID_ARGUMENT.withDescription("Unexpected length").asRuntimeException());
+            Status.INVALID_ARGUMENT
+                .withDescription("Unexpected length or chunk_size")
+                .asRuntimeException());
         return;
       }
       sleepQuietly(opDelayMs);
@@ -527,10 +531,14 @@ public class Wl5ScaleReadTest {
         responseObserver.onError(Status.INVALID_ARGUMENT.asRuntimeException());
         return;
       }
-      if (request.getLength() != expectedChunkBytes) {
+      if (request.getLength() != expectedChunkBytes
+          || request.getChunkSize()
+              != Math.min(expectedChunkBytes, UdsStorage.MAX_READ_CHUNK_BYTES)) {
         unboundedReadObjectDetected.incrementAndGet();
         responseObserver.onError(
-            Status.INVALID_ARGUMENT.withDescription("Missing limit()").asRuntimeException());
+            Status.INVALID_ARGUMENT
+                .withDescription("Missing limit() or chunk_size")
+                .asRuntimeException());
         return;
       }
       sleepQuietly(opDelayMs);

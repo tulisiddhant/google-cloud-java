@@ -138,6 +138,13 @@ public final class Wl5ScaleReadWorkload implements Workload {
     final boolean useGrpc = (config.protocol() == UdsTransport.GRPC);
     final String effectiveDisplayName = useGrpc ? DISPLAY_NAME_GRPC : DISPLAY_NAME_JSON;
 
+    if (useGrpc
+        && clients.udsClient().isPresent()
+        && config.grpcSubchannels() > 0
+        && durationNs > 0L) {
+      prewarmUdsGrpcSubchannels(clients, config);
+    }
+
     final CountDownLatch setupReadyLatch = new CountDownLatch(workerThreads);
     final CountDownLatch startWarmupLatch = new CountDownLatch(1);
     final CountDownLatch warmupDoneLatch = new CountDownLatch(workerThreads);
@@ -252,6 +259,39 @@ public final class Wl5ScaleReadWorkload implements Workload {
       }
       throw new RuntimeException(t);
     }
+  }
+
+  /**
+   * Untimed pre-warm for cold UDS {@code gRPC} runs (such as {@code --workloads=WL5,WL6}) so Tonic
+   * {@code p2c::Balance} initiates TLS handshakes and promotes all {@code grpcSubchannels} into its
+   * ready set before the {@code 48} worker threads open persistent {@code BidiReadObject} streams.
+   */
+  private static void prewarmUdsGrpcSubchannels(ClientProvider clients, BenchmarkConfig config)
+      throws Exception {
+    int target = config.grpcSubchannels();
+    int ready = WorkloadResult.ProcessSnapshot.countEstablishedTcp443(clients.udsClient());
+    if (ready >= target) {
+      return;
+    }
+    BlobId probeBlob = BlobId.of(config.bucketName(), objectNameForWorker(0));
+    for (int attempt = 0; attempt < 20; attempt++) {
+      try (BlobReadSession ignored =
+          clients
+              .primaryClient()
+              .blobReadSession(probeBlob)
+              .get(OP_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+        // Drives Tonic p2c::Balance::poll_ready to connect and promote ready subchannels.
+      }
+      int current = WorkloadResult.ProcessSnapshot.countEstablishedTcp443(clients.udsClient());
+      if (current >= target && attempt >= 1) {
+        ready = current;
+        break;
+      }
+      Thread.sleep(attempt == 0 ? 300L : 100L);
+      ready = WorkloadResult.ProcessSnapshot.countEstablishedTcp443(clients.udsClient());
+    }
+    System.out.println(
+        "[WL5] Pre-warmed UDS gRPC subchannels: tcp443=" + ready + "/" + target);
   }
 
   private void runWorker(

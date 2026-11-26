@@ -163,13 +163,14 @@ public class Wl6ScaleWriteTest {
       assertThat(capturedHeader.hasKnownSize()).isFalse();
       assertThat(capturedHeader.hasIfGenerationMatch()).isFalse();
       assertThat(capturedHeader.getContentType()).isEqualTo("application/octet-stream");
+      assertThat(capturedHeader.getChunkSize()).isEqualTo(UdsStorage.DEFAULT_RESUMABLE_CHUNK_BYTES);
       assertThat(server.frameSizesPerUpload.get(0))
-          .containsExactly(2 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024)
+          .containsExactly(4 * 1024 * 1024, 1 * 1024 * 1024)
           .inOrder();
       assertThat(server.capturedPayloads.get("json-test.bin")).isEqualTo(expected5Mib);
     }
 
-    // 2. gRPC blobAppendableUpload: 4 MiB buffer -> 2 MiB + 2 MiB frames + terminal error wakeup
+    // 2. gRPC blobAppendableUpload: 4 MiB buffer -> single 4 MiB frame + terminal error wakeup
     HermeticWriteServer grpcServer = new HermeticWriteServer(false);
     try (UdsStorage grpcUds =
         UdsStorage.newBuilder(syntheticStorageOptions())
@@ -193,7 +194,7 @@ public class Wl6ScaleWriteTest {
       assertThat(finalized.getGeneration()).isEqualTo(777L);
       assertThat(grpcServer.headers.get(0).getTransport()).isEqualTo(Transport.GRPC);
       assertThat(grpcServer.frameSizesPerUpload.get(0))
-          .containsExactly(2 * 1024 * 1024, 2 * 1024 * 1024)
+          .containsExactly(4 * 1024 * 1024)
           .inOrder();
 
       // Inject mid-stream server error (RESOURCE_EXHAUSTED -> HTTP 429) and verify writer wakes
