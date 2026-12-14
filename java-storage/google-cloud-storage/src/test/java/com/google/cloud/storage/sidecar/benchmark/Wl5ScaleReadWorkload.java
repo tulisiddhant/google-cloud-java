@@ -74,8 +74,8 @@ public final class Wl5ScaleReadWorkload implements Workload {
         DEFAULT_WORKER_THREADS,
         DEFAULT_CHUNK_BYTES,
         DEFAULT_CHUNKS_PER_OBJECT,
-        DEFAULT_WARMUP_SEC,
-        DEFAULT_DURATION_SEC,
+        Long.getLong("bench.wl5.warmup.sec", DEFAULT_WARMUP_SEC),
+        Long.getLong("bench.wl5.duration.sec", DEFAULT_DURATION_SEC),
         0);
   }
 
@@ -138,10 +138,7 @@ public final class Wl5ScaleReadWorkload implements Workload {
     final boolean useGrpc = (config.protocol() == UdsTransport.GRPC);
     final String effectiveDisplayName = useGrpc ? DISPLAY_NAME_GRPC : DISPLAY_NAME_JSON;
 
-    if (useGrpc
-        && clients.udsClient().isPresent()
-        && config.grpcSubchannels() > 0
-        && durationNs > 0L) {
+    if (useGrpc && clients.udsClient().isPresent() && durationNs > 0L) {
       prewarmUdsGrpcSubchannels(clients, config);
     }
 
@@ -262,36 +259,113 @@ public final class Wl5ScaleReadWorkload implements Workload {
   }
 
   /**
-   * Untimed pre-warm for cold UDS {@code gRPC} runs (such as {@code --workloads=WL5,WL6}) so Tonic
-   * {@code p2c::Balance} initiates TLS handshakes and promotes all {@code grpcSubchannels} into its
-   * ready set before the {@code 48} worker threads open persistent {@code BidiReadObject} streams.
+   * Resolves the effective Rust upstream gRPC subchannel count ({@code config.grpcSubchannels()}
+   * when positive, otherwise {@code max(4, availableProcessors())} matching Rust's untouched
+   * default).
    */
-  private static void prewarmUdsGrpcSubchannels(ClientProvider clients, BenchmarkConfig config)
-      throws Exception {
-    int target = config.grpcSubchannels();
+  public static int resolveTargetGrpcSubchannels(BenchmarkConfig config) {
+    return config.grpcSubchannels() > 0
+        ? config.grpcSubchannels()
+        : Math.max(4, Runtime.getRuntime().availableProcessors());
+  }
+
+  /**
+   * Untimed pre-warm for cold UDS {@code gRPC} runs (such as per-workload fresh-JVM runs) so Tonic
+   * {@code p2c::Balance} initiates TLS handshakes and promotes all {@code grpcSubchannels} (up to
+   * the untouched {@code 192}-subchannel Rust default on {@code c4-standard-192}) into its ready
+   * set before the {@code 48} worker threads open persistent streams.
+   */
+  public static void prewarmUdsGrpcSubchannels(
+      final ClientProvider clients, final BenchmarkConfig config) throws Exception {
+    final int target = resolveTargetGrpcSubchannels(config);
     int ready = WorkloadResult.ProcessSnapshot.countEstablishedTcp443(clients.udsClient());
     if (ready >= target) {
       return;
     }
-    BlobId probeBlob = BlobId.of(config.bucketName(), objectNameForWorker(0));
-    for (int attempt = 0; attempt < 20; attempt++) {
-      try (BlobReadSession ignored =
-          clients
-              .primaryClient()
-              .blobReadSession(probeBlob)
-              .get(OP_TIMEOUT_SEC, TimeUnit.SECONDS)) {
-        // Drives Tonic p2c::Balance::poll_ready to connect and promote ready subchannels.
-      }
-      int current = WorkloadResult.ProcessSnapshot.countEstablishedTcp443(clients.udsClient());
-      if (current >= target && attempt >= 1) {
-        ready = current;
-        break;
-      }
-      Thread.sleep(attempt == 0 ? 300L : 100L);
-      ready = WorkloadResult.ProcessSnapshot.countEstablishedTcp443(clients.udsClient());
+    final long startMs = System.currentTimeMillis();
+    final long maxWaitMs = Long.getLong("bench.uds.prewarm.max.ms", 25_000L);
+    final long plateauMs = Long.getLong("bench.uds.prewarm.plateau.ms", 4_000L);
+    final int probeThreads = Math.min(16, Math.max(4, target / 8));
+    final BlobId probeBlob = BlobId.of(config.bucketName(), objectNameForWorker(0));
+    final AtomicBoolean done = new AtomicBoolean(false);
+    final AtomicReference<Throwable> probeError = new AtomicReference<Throwable>(null);
+
+    List<Thread> probers = new ArrayList<Thread>(probeThreads);
+    for (int i = 0; i < probeThreads; i++) {
+      Thread t =
+          new Thread(
+              new Runnable() {
+                @Override
+                public void run() {
+                  while (!done.get()) {
+                    try (BlobReadSession ignored =
+                        clients
+                            .primaryClient()
+                            .blobReadSession(probeBlob)
+                            .get(OP_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+                      // Drives Tonic p2c::Balance::poll_ready to connect and promote subchannels.
+                    } catch (Throwable err) {
+                      if (!done.get()) {
+                        probeError.compareAndSet(null, err);
+                        done.set(true);
+                      }
+                      return;
+                    }
+                  }
+                }
+              },
+              "uds-prewarm-" + i);
+      t.setDaemon(true);
+      probers.add(t);
+      t.start();
     }
+
+    int highWater = Math.max(0, ready);
+    long lastIncreaseMs = System.currentTimeMillis();
+    try {
+      while (!done.get()) {
+        Thread.sleep(250L);
+        int current = WorkloadResult.ProcessSnapshot.countEstablishedTcp443(clients.udsClient());
+        long now = System.currentTimeMillis();
+        if (current > highWater) {
+          highWater = current;
+          lastIncreaseMs = now;
+        }
+        ready = current;
+        if (current >= target) {
+          break;
+        }
+        if (now - startMs >= maxWaitMs) {
+          break;
+        }
+        if (highWater >= Math.min(48, target) && (now - lastIncreaseMs) >= plateauMs) {
+          break;
+        }
+      }
+    } finally {
+      done.set(true);
+      for (int i = 0; i < probers.size(); i++) {
+        probers.get(i).join(10_000L);
+      }
+    }
+
+    Throwable err = probeError.get();
+    if (err != null) {
+      if (err instanceof Exception) {
+        throw (Exception) err;
+      }
+      throw new RuntimeException(err);
+    }
+    ready = WorkloadResult.ProcessSnapshot.countEstablishedTcp443(clients.udsClient());
+    long elapsedMs = System.currentTimeMillis() - startMs;
     System.out.println(
-        "[WL5] Pre-warmed UDS gRPC subchannels: tcp443=" + ready + "/" + target);
+        "[PREWARM] UDS gRPC subchannels: tcp443="
+            + ready
+            + "/"
+            + target
+            + " in "
+            + elapsedMs
+            + "ms");
   }
 
   private void runWorker(

@@ -86,12 +86,15 @@ public final class BenchmarkSuiteRunner {
     System.out.printf(
         Locale.US,
         "[SUITE] Starting driver=%s protocol=%s bucketType=%s bucket=%s "
-            + "nativePool=%d grpcSubchannels=%d udsChannels=%d java=%s%n",
+            + "nativePool=%d javaGrpcChannels=%d httpMaxConnections=%d "
+            + "grpcSubchannels=%d udsChannels=%d java=%s%n",
         config.driver().cliName(),
         config.protocol().name(),
         config.bucketType().cliName(),
         config.bucketName(),
         config.nativePoolSize(),
+        Integer.getInteger("gcs.java.grpc.channels", 0),
+        Integer.getInteger("http.maxConnections", 5),
         config.grpcSubchannels(),
         config.udsChannelCount(),
         System.getProperty("java.version"));
@@ -120,6 +123,8 @@ public final class BenchmarkSuiteRunner {
     suiteRecord.projectId = config.projectId();
     suiteRecord.bucketName = config.bucketName();
     suiteRecord.nativePoolSize = config.nativePoolSize();
+    suiteRecord.javaGrpcChannels = Integer.getInteger("gcs.java.grpc.channels", 0);
+    suiteRecord.httpMaxConnections = Integer.getInteger("http.maxConnections", 5);
     suiteRecord.grpcSubchannels = config.grpcSubchannels();
     suiteRecord.udsChannelCount = config.udsChannelCount();
     suiteRecord.javaVersion = System.getProperty("java.version", "unknown");
@@ -186,6 +191,8 @@ public final class BenchmarkSuiteRunner {
     public String projectId;
     public String bucketName;
     public int nativePoolSize;
+    public int javaGrpcChannels;
+    public int httpMaxConnections;
     public int grpcSubchannels;
     public int udsChannelCount;
     public String javaVersion;

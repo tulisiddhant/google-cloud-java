@@ -117,6 +117,28 @@ public class Wl5ScaleReadTest {
   }
 
   @Test
+  public void resolveTargetGrpcSubchannelsUsesExplicitOrCpuDefault() {
+    BenchmarkConfig defaultCfg =
+        BenchmarkConfig.newBuilder()
+            .setDriver(BenchmarkConfig.DriverType.UDS_INPROC)
+            .setProtocol(UdsTransport.GRPC)
+            .setBucketType(BenchmarkConfig.BucketType.REGIONAL)
+            .setGrpcSubchannels(0)
+            .build();
+    assertThat(Wl5ScaleReadWorkload.resolveTargetGrpcSubchannels(defaultCfg))
+        .isEqualTo(Math.max(4, Runtime.getRuntime().availableProcessors()));
+
+    BenchmarkConfig explicitCfg =
+        BenchmarkConfig.newBuilder()
+            .setDriver(BenchmarkConfig.DriverType.UDS_INPROC)
+            .setProtocol(UdsTransport.GRPC)
+            .setBucketType(BenchmarkConfig.BucketType.REGIONAL)
+            .setGrpcSubchannels(48)
+            .build();
+    assertThat(Wl5ScaleReadWorkload.resolveTargetGrpcSubchannels(explicitCfg)).isEqualTo(48);
+  }
+
+  @Test
   public void wl5GrpcOpens48DistinctObjectsStepsAcross12ChunksAndUsesWallClockActiveSec()
       throws Exception {
     int testChunkBytes = 32 * 1024;

@@ -28,6 +28,7 @@ import com.google.api.core.ObsoleteApi;
 import com.google.api.gax.core.CredentialsProvider;
 import com.google.api.gax.core.FixedCredentialsProvider;
 import com.google.api.gax.core.NoCredentialsProvider;
+import com.google.api.gax.grpc.ChannelPoolSettings;
 import com.google.api.gax.grpc.GrpcCallSettings;
 import com.google.api.gax.grpc.GrpcInterceptorProvider;
 import com.google.api.gax.grpc.GrpcStubCallableFactory;
@@ -232,6 +233,12 @@ public final class GrpcStorageOptions extends StorageOptions
    *   <li>Any {@code x-goog-user-project} provided by {@link #credentials}
    * </ol>
    */
+  @VisibleForTesting
+  static int configuredGrpcChannelCount() {
+    int count = Integer.getInteger("gcs.java.grpc.channels", 0);
+    return count > 1 ? count : 0;
+  }
+
   private Tuple<StorageSettings, Opts<UserProject>> resolveSettingsAndOpts() throws IOException {
     String endpoint = getHost();
     URI uri = URI.create(endpoint);
@@ -328,6 +335,12 @@ public final class GrpcStorageOptions extends StorageOptions
             .setAllowNonDefaultServiceAccount(true)
             .setAttemptDirectPath(attemptDirectPath || attemptDirectPathXdsOverInterconnect)
             .setAttemptDirectPathXdsOverInterconnect(attemptDirectPathXdsOverInterconnect);
+
+    int configuredGrpcChannels = configuredGrpcChannelCount();
+    if (configuredGrpcChannels > 1) {
+      channelProviderBuilder.setChannelPoolSettings(
+          ChannelPoolSettings.staticallySized(configuredGrpcChannels));
+    }
 
     if (!DIRECT_PATH_BOUND_TOKEN_DISABLED) {
       channelProviderBuilder.setAllowHardBoundTokenTypes(

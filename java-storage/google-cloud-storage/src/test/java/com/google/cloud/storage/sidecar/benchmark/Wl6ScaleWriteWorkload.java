@@ -98,8 +98,8 @@ public final class Wl6ScaleWriteWorkload implements Workload {
         DEFAULT_WORKER_THREADS,
         DEFAULT_BUFFER_BYTES,
         DEFAULT_WRITES_PER_OBJECT,
-        DEFAULT_WARMUP_SEC,
-        DEFAULT_DURATION_SEC,
+        Long.getLong("bench.wl6.warmup.sec", DEFAULT_WARMUP_SEC),
+        Long.getLong("bench.wl6.duration.sec", DEFAULT_DURATION_SEC),
         0);
   }
 
@@ -166,6 +166,10 @@ public final class Wl6ScaleWriteWorkload implements Workload {
 
     final boolean useGrpc = (config.protocol() == UdsTransport.GRPC);
     final String effectiveDisplayName = useGrpc ? DISPLAY_NAME_GRPC : DISPLAY_NAME_JSON;
+
+    if (useGrpc && clients.udsClient().isPresent() && durationNs > 0L) {
+      Wl5ScaleReadWorkload.prewarmUdsGrpcSubchannels(clients, config);
+    }
 
     // Pre-initialize one incompressible 4 MiB byte[] shared read-only across all 48 workers
     final byte[] sharedPayload = new byte[bufferBytes];
