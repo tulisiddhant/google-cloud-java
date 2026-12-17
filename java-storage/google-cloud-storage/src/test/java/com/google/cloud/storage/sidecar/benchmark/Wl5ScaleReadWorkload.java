@@ -54,6 +54,7 @@ public final class Wl5ScaleReadWorkload implements Workload {
       "Scale Read (16 MiB Chunks of 200 MiB \u00d7 48 Threads, 5 Minutes via ReadChannel)";
 
   public static final int DEFAULT_WORKER_THREADS = 48;
+  public static final String WORKER_THREADS_PROPERTY = "bench.wl5.threads";
   public static final int DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024;
   public static final int DEFAULT_CHUNKS_PER_OBJECT = 12;
   public static final long DEFAULT_WARMUP_SEC = 15L;
@@ -69,9 +70,26 @@ public final class Wl5ScaleReadWorkload implements Workload {
   private final long durationNs;
   private final int minOpsPerWorker;
 
+  public static int configuredWorkerThreads() {
+    int threads = Integer.getInteger(WORKER_THREADS_PROPERTY, DEFAULT_WORKER_THREADS);
+    if (threads <= 0) {
+      throw new IllegalArgumentException(
+          WORKER_THREADS_PROPERTY + " must be > 0, got: " + threads);
+    }
+    return threads;
+  }
+
+  public static String formatDisplayName(boolean useGrpc, int workerThreads) {
+    return useGrpc
+        ? "Scale Read (16 MiB Chunks of 200 MiB \u00d7 " + workerThreads + " Threads, 5 Minutes)"
+        : "Scale Read (16 MiB Chunks of 200 MiB \u00d7 "
+            + workerThreads
+            + " Threads, 5 Minutes via ReadChannel)";
+  }
+
   public Wl5ScaleReadWorkload() {
     this(
-        DEFAULT_WORKER_THREADS,
+        configuredWorkerThreads(),
         DEFAULT_CHUNK_BYTES,
         DEFAULT_CHUNKS_PER_OBJECT,
         Long.getLong("bench.wl5.warmup.sec", DEFAULT_WARMUP_SEC),
@@ -105,6 +123,10 @@ public final class Wl5ScaleReadWorkload implements Workload {
     this.minOpsPerWorker = minOpsPerWorker;
   }
 
+  public int workerThreads() {
+    return workerThreads;
+  }
+
   public static String objectNameForWorker(int workerIndex) {
     return "bench-200mb-" + workerIndex + ".bin";
   }
@@ -116,7 +138,7 @@ public final class Wl5ScaleReadWorkload implements Workload {
 
   @Override
   public String displayName() {
-    return DISPLAY_NAME_GRPC;
+    return formatDisplayName(true, workerThreads);
   }
 
   @Override
@@ -136,7 +158,7 @@ public final class Wl5ScaleReadWorkload implements Workload {
     }
 
     final boolean useGrpc = (config.protocol() == UdsTransport.GRPC);
-    final String effectiveDisplayName = useGrpc ? DISPLAY_NAME_GRPC : DISPLAY_NAME_JSON;
+    final String effectiveDisplayName = formatDisplayName(useGrpc, workerThreads);
 
     if (useGrpc && clients.udsClient().isPresent() && durationNs > 0L) {
       prewarmUdsGrpcSubchannels(clients, config);

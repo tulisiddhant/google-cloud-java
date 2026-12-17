@@ -132,6 +132,33 @@ public class Wl6ScaleWriteTest {
   }
 
   @Test
+  public void workerThreadsPropertyOverridesDefaultAndSupports192SlotNames() {
+    String prev = System.getProperty(Wl6ScaleWriteWorkload.WORKER_THREADS_PROPERTY);
+    try {
+      System.clearProperty(Wl6ScaleWriteWorkload.WORKER_THREADS_PROPERTY);
+      Wl6ScaleWriteWorkload def = new Wl6ScaleWriteWorkload();
+      assertThat(def.workerThreads()).isEqualTo(48);
+      assertThat(def.displayName()).isEqualTo(Wl6ScaleWriteWorkload.DISPLAY_NAME_GRPC);
+
+      System.setProperty(Wl6ScaleWriteWorkload.WORKER_THREADS_PROPERTY, "192");
+      Wl6ScaleWriteWorkload scaled = new Wl6ScaleWriteWorkload();
+      assertThat(scaled.workerThreads()).isEqualTo(192);
+      assertThat(scaled.displayName()).contains("192 Threads");
+      assertThat(Wl6ScaleWriteWorkload.formatDisplayName(false, 192)).contains("192 Threads");
+      assertThat(Wl6ScaleWriteWorkload.slotObjectName(191, 0L))
+          .isEqualTo("bench-write-w191-slot0.bin");
+      assertThat(Wl6ScaleWriteWorkload.slotObjectName(191, 1L))
+          .isEqualTo("bench-write-w191-slot1.bin");
+    } finally {
+      if (prev == null) {
+        System.clearProperty(Wl6ScaleWriteWorkload.WORKER_THREADS_PROPERTY);
+      } else {
+        System.setProperty(Wl6ScaleWriteWorkload.WORKER_THREADS_PROPERTY, prev);
+      }
+    }
+  }
+
+  @Test
   public void udsWriteStreamsSliceAt2MibLeaveJsonKnownSizeUnsetAndWakeWriterOnError()
       throws Exception {
     HermeticWriteServer server = new HermeticWriteServer(true);

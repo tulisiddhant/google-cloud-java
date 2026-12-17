@@ -139,6 +139,30 @@ public class Wl5ScaleReadTest {
   }
 
   @Test
+  public void workerThreadsPropertyOverridesDefaultAndFormatsDisplayName() {
+    String prev = System.getProperty(Wl5ScaleReadWorkload.WORKER_THREADS_PROPERTY);
+    try {
+      System.clearProperty(Wl5ScaleReadWorkload.WORKER_THREADS_PROPERTY);
+      Wl5ScaleReadWorkload def = new Wl5ScaleReadWorkload();
+      assertThat(def.workerThreads()).isEqualTo(48);
+      assertThat(def.displayName()).isEqualTo(Wl5ScaleReadWorkload.DISPLAY_NAME_GRPC);
+
+      System.setProperty(Wl5ScaleReadWorkload.WORKER_THREADS_PROPERTY, "192");
+      Wl5ScaleReadWorkload scaled = new Wl5ScaleReadWorkload();
+      assertThat(scaled.workerThreads()).isEqualTo(192);
+      assertThat(scaled.displayName()).contains("192 Threads");
+      assertThat(Wl5ScaleReadWorkload.formatDisplayName(false, 192)).contains("192 Threads");
+      assertThat(Wl5ScaleReadWorkload.objectNameForWorker(191)).isEqualTo("bench-200mb-191.bin");
+    } finally {
+      if (prev == null) {
+        System.clearProperty(Wl5ScaleReadWorkload.WORKER_THREADS_PROPERTY);
+      } else {
+        System.setProperty(Wl5ScaleReadWorkload.WORKER_THREADS_PROPERTY, prev);
+      }
+    }
+  }
+
+  @Test
   public void wl5GrpcOpens48DistinctObjectsStepsAcross12ChunksAndUsesWallClockActiveSec()
       throws Exception {
     int testChunkBytes = 32 * 1024;

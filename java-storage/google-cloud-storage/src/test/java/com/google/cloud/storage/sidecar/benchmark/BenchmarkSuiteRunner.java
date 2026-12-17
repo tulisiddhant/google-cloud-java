@@ -87,7 +87,7 @@ public final class BenchmarkSuiteRunner {
         Locale.US,
         "[SUITE] Starting driver=%s protocol=%s bucketType=%s bucket=%s "
             + "nativePool=%d javaGrpcChannels=%d httpMaxConnections=%d "
-            + "grpcSubchannels=%d udsChannels=%d java=%s%n",
+            + "grpcSubchannels=%d udsChannels=%d wl5Threads=%d wl6Threads=%d java=%s%n",
         config.driver().cliName(),
         config.protocol().name(),
         config.bucketType().cliName(),
@@ -97,6 +97,8 @@ public final class BenchmarkSuiteRunner {
         Integer.getInteger("http.maxConnections", 5),
         config.grpcSubchannels(),
         config.udsChannelCount(),
+        Wl5ScaleReadWorkload.configuredWorkerThreads(),
+        Wl6ScaleWriteWorkload.configuredWorkerThreads(),
         System.getProperty("java.version"));
 
     try (ClientProvider clients = ClientProvider.create(config)) {
@@ -127,6 +129,8 @@ public final class BenchmarkSuiteRunner {
     suiteRecord.httpMaxConnections = Integer.getInteger("http.maxConnections", 5);
     suiteRecord.grpcSubchannels = config.grpcSubchannels();
     suiteRecord.udsChannelCount = config.udsChannelCount();
+    suiteRecord.wl5WorkerThreads = Wl5ScaleReadWorkload.configuredWorkerThreads();
+    suiteRecord.wl6WorkerThreads = Wl6ScaleWriteWorkload.configuredWorkerThreads();
     suiteRecord.javaVersion = System.getProperty("java.version", "unknown");
     suiteRecord.jvmName = System.getProperty("java.vm.name", "unknown");
     suiteRecord.suiteStartUtc = Instant.now().toString();
@@ -195,6 +199,8 @@ public final class BenchmarkSuiteRunner {
     public int httpMaxConnections;
     public int grpcSubchannels;
     public int udsChannelCount;
+    public int wl5WorkerThreads;
+    public int wl6WorkerThreads;
     public String javaVersion;
     public String jvmName;
     public String suiteStartUtc;

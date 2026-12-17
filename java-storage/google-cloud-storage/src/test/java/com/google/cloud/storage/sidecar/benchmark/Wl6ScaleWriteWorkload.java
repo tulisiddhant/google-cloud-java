@@ -73,6 +73,7 @@ public final class Wl6ScaleWriteWorkload implements Workload {
       "Scale Write (200 MiB Objects via WriteChannel \u00d7 48 Threads, 5 Minutes)";
 
   public static final int DEFAULT_WORKER_THREADS = 48;
+  public static final String WORKER_THREADS_PROPERTY = "bench.wl6.threads";
   public static final int DEFAULT_BUFFER_BYTES = 4 * 1024 * 1024;
   public static final int DEFAULT_WRITES_PER_OBJECT = 50;
   public static final long EXPECTED_DEFAULT_OBJECT_BYTES =
@@ -80,7 +81,7 @@ public final class Wl6ScaleWriteWorkload implements Workload {
   public static final long DEFAULT_WARMUP_SEC = 15L;
   public static final long DEFAULT_DURATION_SEC = 300L;
 
-  private static final int CLEANUP_POOL_THREADS = 16;
+  private static final int CLEANUP_POOL_THREADS = 48;
   private static final long OP_TIMEOUT_SEC = 300L;
   private static final BlobAppendableUploadConfig APPENDABLE_FINALIZE_CONFIG =
       BlobAppendableUploadConfig.of().withCloseAction(CloseAction.FINALIZE_WHEN_CLOSING);
@@ -93,9 +94,28 @@ public final class Wl6ScaleWriteWorkload implements Workload {
   private final long durationNs;
   private final int minOpsPerWorker;
 
+  public static int configuredWorkerThreads() {
+    int threads = Integer.getInteger(WORKER_THREADS_PROPERTY, DEFAULT_WORKER_THREADS);
+    if (threads <= 0) {
+      throw new IllegalArgumentException(
+          WORKER_THREADS_PROPERTY + " must be > 0, got: " + threads);
+    }
+    return threads;
+  }
+
+  public static String formatDisplayName(boolean useGrpc, int workerThreads) {
+    return useGrpc
+        ? "Scale Write (200 MiB Objects via BidiWriteObject \u00d7 "
+            + workerThreads
+            + " Threads, 5 Minutes)"
+        : "Scale Write (200 MiB Objects via WriteChannel \u00d7 "
+            + workerThreads
+            + " Threads, 5 Minutes)";
+  }
+
   public Wl6ScaleWriteWorkload() {
     this(
-        DEFAULT_WORKER_THREADS,
+        configuredWorkerThreads(),
         DEFAULT_BUFFER_BYTES,
         DEFAULT_WRITES_PER_OBJECT,
         Long.getLong("bench.wl6.warmup.sec", DEFAULT_WARMUP_SEC),
@@ -130,6 +150,10 @@ public final class Wl6ScaleWriteWorkload implements Workload {
     this.minOpsPerWorker = minOpsPerWorker;
   }
 
+  public int workerThreads() {
+    return workerThreads;
+  }
+
   public static String slotObjectName(int workerIndex, long opSequence) {
     long slot = opSequence & 1L;
     return "bench-write-w" + workerIndex + "-slot" + slot + ".bin";
@@ -142,7 +166,7 @@ public final class Wl6ScaleWriteWorkload implements Workload {
 
   @Override
   public String displayName() {
-    return DISPLAY_NAME_GRPC;
+    return formatDisplayName(true, workerThreads);
   }
 
   @Override
@@ -165,7 +189,7 @@ public final class Wl6ScaleWriteWorkload implements Workload {
     }
 
     final boolean useGrpc = (config.protocol() == UdsTransport.GRPC);
-    final String effectiveDisplayName = useGrpc ? DISPLAY_NAME_GRPC : DISPLAY_NAME_JSON;
+    final String effectiveDisplayName = formatDisplayName(useGrpc, workerThreads);
 
     if (useGrpc && clients.udsClient().isPresent() && durationNs > 0L) {
       Wl5ScaleReadWorkload.prewarmUdsGrpcSubchannels(clients, config);
