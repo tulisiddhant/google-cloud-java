@@ -131,6 +131,8 @@ public final class BenchmarkSuiteRunner {
     suiteRecord.udsChannelCount = config.udsChannelCount();
     suiteRecord.wl5WorkerThreads = Wl5ScaleReadWorkload.configuredWorkerThreads();
     suiteRecord.wl6WorkerThreads = Wl6ScaleWriteWorkload.configuredWorkerThreads();
+    suiteRecord.dataPlane =
+        clients.udsClient().isPresent() ? clients.udsClient().get().getActiveDataPlane() : "native";
     suiteRecord.javaVersion = System.getProperty("java.version", "unknown");
     suiteRecord.jvmName = System.getProperty("java.vm.name", "unknown");
     suiteRecord.suiteStartUtc = Instant.now().toString();
@@ -156,7 +158,7 @@ public final class BenchmarkSuiteRunner {
       System.out.printf(
           Locale.US,
           "[%s] Done: ops=%d activeSec=%.2fs P50=%.2fms P90=%.2fms P99=%.2fms "
-              + "MB/s=%.2f ops/s=%.2f tcp443=%d rxGbps=%.2f txGbps=%.2f%n",
+              + "MB/s=%.2f ops/s=%.2f tcp443=%d rxGbps=%.2f txGbps=%.2f dp=%s fallbacks=%d%n",
           res.workloadId(),
           res.completedOps(),
           res.activeSec(),
@@ -167,7 +169,9 @@ public final class BenchmarkSuiteRunner {
           res.opsPerSec(),
           rec.establishedTcp443,
           rec.nicRxGbps,
-          rec.nicTxGbps);
+          rec.nicTxGbps,
+          rec.dataPlane,
+          rec.shmLaneFallbacks);
     }
 
     suiteRecord.suiteEndUtc = Instant.now().toString();
@@ -201,6 +205,7 @@ public final class BenchmarkSuiteRunner {
     public int udsChannelCount;
     public int wl5WorkerThreads;
     public int wl6WorkerThreads;
+    public String dataPlane;
     public String javaVersion;
     public String jvmName;
     public String suiteStartUtc;
@@ -228,6 +233,10 @@ public final class BenchmarkSuiteRunner {
     public double rustCpuCoresUsed;
     public long jvmPeakRssBytes;
     public long rustPeakRssBytes;
+    public long jvmPssBytes;
+    public long rustPssBytes;
+    public String dataPlane;
+    public long shmLaneFallbacks;
     public int establishedTcp443;
     public double nicRxGbps;
     public double nicTxGbps;
@@ -254,6 +263,10 @@ public final class BenchmarkSuiteRunner {
         rec.rustCpuCoresUsed = d.rustCpuCoresUsed;
         rec.jvmPeakRssBytes = d.jvmPeakRssBytes;
         rec.rustPeakRssBytes = d.rustPeakRssBytes;
+        rec.jvmPssBytes = d.jvmPssBytes;
+        rec.rustPssBytes = d.rustPssBytes;
+        rec.dataPlane = d.dataPlane;
+        rec.shmLaneFallbacks = d.shmLaneFallbacks;
         rec.establishedTcp443 = d.establishedTcp443;
         rec.nicRxGbps = d.nicRxGbps;
         rec.nicTxGbps = d.nicTxGbps;

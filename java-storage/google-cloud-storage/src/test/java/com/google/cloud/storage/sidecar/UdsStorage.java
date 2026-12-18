@@ -78,6 +78,7 @@ import com.google.cloud.storage.sidecar.proto.WriteObjectResponse;
 import com.google.cloud.storage.sidecar.proto.WriteRequest;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.UnsafeByteOperations;
 import io.grpc.Channel;
 import io.grpc.ClientInterceptors;
 import io.grpc.Context;
@@ -126,6 +127,7 @@ public final class UdsStorage implements Storage {
   private final UdsServerRuntime serverRuntime;
   private final UdsChannelFactory.ChannelHandle channelHandle;
   private final GcsSessionManager sessionManager;
+  private final UdsDataPlaneClient dataPlane;
   private final GcsCoreGrpc.GcsCoreBlockingStub[] blockingStubs;
   private final GcsCoreGrpc.GcsCoreStub[] asyncStubs;
   private final AtomicInteger stubRoundRobin = new AtomicInteger(0);
@@ -138,7 +140,8 @@ public final class UdsStorage implements Storage {
       int grpcSubchannels,
       UdsServerRuntime serverRuntime,
       UdsChannelFactory.ChannelHandle channelHandle,
-      GcsSessionManager sessionManager) {
+      GcsSessionManager sessionManager,
+      UdsDataPlaneClient dataPlane) {
     this.options = options;
     this.driverMode = driverMode;
     this.transport = transport;
@@ -146,6 +149,7 @@ public final class UdsStorage implements Storage {
     this.serverRuntime = serverRuntime;
     this.channelHandle = channelHandle;
     this.sessionManager = sessionManager;
+    this.dataPlane = dataPlane;
 
     List<ManagedChannel> rawChannels = channelHandle.channels();
     int n = rawChannels.size();
@@ -174,6 +178,11 @@ public final class UdsStorage implements Storage {
     private String inprocLibraryPath;
     private UdsServerRuntime customRuntime;
     private long startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS;
+    private UdsDataPlaneClient.Mode dataPlaneMode = UdsDataPlaneClient.Mode.fromSystemProperty();
+    private int shmMinBytes = UdsDataPlaneClient.DEFAULT_SHM_MIN_BYTES;
+    private int shmNumLanes = UdsShmPool.DEFAULT_NUM_LANES;
+    private int shmSlotsPerLane = UdsShmPool.DEFAULT_SLOTS_PER_LANE;
+    private int shmSlotBytes = UdsShmPool.DEFAULT_SLOT_BYTES;
 
     private Builder(StorageOptions baseOptions) {
       this.baseOptions = requireNonNull(baseOptions, "baseOptions");
@@ -228,6 +237,23 @@ public final class UdsStorage implements Storage {
       return this;
     }
 
+    public Builder setDataPlaneMode(UdsDataPlaneClient.Mode dataPlaneMode) {
+      this.dataPlaneMode = requireNonNull(dataPlaneMode, "dataPlaneMode");
+      return this;
+    }
+
+    public Builder setShmMinBytes(int shmMinBytes) {
+      this.shmMinBytes = Math.max(0, shmMinBytes);
+      return this;
+    }
+
+    public Builder setShmPoolConfig(int numLanes, int slotsPerLane, int slotBytes) {
+      this.shmNumLanes = numLanes;
+      this.shmSlotsPerLane = slotsPerLane;
+      this.shmSlotBytes = slotBytes;
+      return this;
+    }
+
     public UdsStorage build() throws IOException {
       String resolvedSocket =
           (socketPath == null || socketPath.isEmpty())
@@ -238,6 +264,7 @@ public final class UdsStorage implements Storage {
           customRuntime != null ? customRuntime : createRuntime(resolvedSocket);
       UdsChannelFactory.ChannelHandle chHandle = null;
       GcsSessionManager sessMgr = null;
+      UdsDataPlaneClient dpClient = null;
       boolean ok = false;
       try {
         runtime.start();
@@ -255,13 +282,31 @@ public final class UdsStorage implements Storage {
                   .stats(StatsRequest.newBuilder().setResetPeakRss(false).build());
           ((SidecarServerRuntime) runtime).recordServerPid(stats.getPid());
         }
+        dpClient =
+            UdsDataPlaneClient.create(
+                resolvedSocket,
+                dataPlaneMode,
+                shmMinBytes,
+                shmNumLanes,
+                shmSlotsPerLane,
+                shmSlotBytes);
         UdsStorage instance =
             new UdsStorage(
-                baseOptions, driverMode, transport, grpcSubchannels, runtime, chHandle, sessMgr);
+                baseOptions,
+                driverMode,
+                transport,
+                grpcSubchannels,
+                runtime,
+                chHandle,
+                sessMgr,
+                dpClient);
         ok = true;
         return instance;
       } finally {
         if (!ok) {
+          if (dpClient != null) {
+            dpClient.close();
+          }
           if (sessMgr != null) {
             sessMgr.close();
           }
@@ -328,6 +373,18 @@ public final class UdsStorage implements Storage {
     return sessionManager;
   }
 
+  public String getActiveDataPlane() {
+    return dataPlane.activeMode();
+  }
+
+  public long getShmLaneFallbacks() {
+    return dataPlane.laneFallbackCount();
+  }
+
+  public UdsDataPlaneClient getDataPlaneClient() {
+    return dataPlane;
+  }
+
   /** Queries {@code GcsCore.Stats} for supplementary Rust core CPU & VmHWM diagnostics. */
   public StatsResponse getCoreStats(boolean resetPeakRss) {
     return blockingStub()
@@ -362,19 +419,23 @@ public final class UdsStorage implements Storage {
       return;
     }
     try {
-      sessionManager.close();
+      dataPlane.close();
     } finally {
       try {
-        GcsCoreGrpc.newBlockingStub(channelHandle.channel())
-            .withDeadlineAfter(2, TimeUnit.SECONDS)
-            .shutdown(Empty.getDefaultInstance());
-      } catch (RuntimeException ignored) {
-        // Server may already be shutting down.
+        sessionManager.close();
       } finally {
         try {
-          channelHandle.close();
+          GcsCoreGrpc.newBlockingStub(channelHandle.channel())
+              .withDeadlineAfter(2, TimeUnit.SECONDS)
+              .shutdown(Empty.getDefaultInstance());
+        } catch (RuntimeException ignored) {
+          // Server may already be shutting down.
         } finally {
-          serverRuntime.close();
+          try {
+            channelHandle.close();
+          } finally {
+            serverRuntime.close();
+          }
         }
       }
     }
@@ -471,7 +532,7 @@ public final class UdsStorage implements Storage {
     private final long handle;
     private final BlobInfo blobInfo;
     private final AtomicBoolean sessionClosed = new AtomicBoolean(false);
-    private final Set<SettableApiFuture<?>> inflightReads = ConcurrentHashMap.newKeySet();
+    private final Set<ApiFuture<?>> inflightReads = ConcurrentHashMap.newKeySet();
 
     UdsBlobReadSession(long handle, BlobInfo blobInfo) {
       this.handle = handle;
@@ -506,6 +567,26 @@ public final class UdsStorage implements Storage {
 
       long requestedLen = maxLenOpt.isPresent() ? maxLenOpt.getAsLong() : -1L;
       int initialCapacity = computeInitialCapacity(offset, maxLenOpt);
+
+      // Route bulk reads >= minBytes (or open-ended reads) over the <socket>.data SHM/RAW plane.
+      // Tiny seeks (< 64 KiB, e.g. WL4 8 KiB) remain on Tier 1 gRPC to avoid lane checkout overhead.
+      if (dataPlane.isActive() && (requestedLen < 0L || requestedLen >= dataPlane.minBytes())) {
+        if (sessionClosed.get()) {
+          SettableApiFuture<byte[]> failed = SettableApiFuture.create();
+          failed.setException(new IOException("BlobReadSession closed"));
+          return failed;
+        }
+        final ApiFuture<byte[]> dpFuture =
+            dataPlane.readRangeFuture(
+                handle, offset, requestedLen, initialCapacity, MAX_READ_CHUNK_BYTES);
+        inflightReads.add(dpFuture);
+        dpFuture.addListener(() -> inflightReads.remove(dpFuture), MoreExecutors.directExecutor());
+        if (sessionClosed.get()) {
+          dpFuture.cancel(true);
+        }
+        return dpFuture;
+      }
+
       int effectiveChunkSize =
           (requestedLen > 0L) ? (int) Math.min(requestedLen, (long) MAX_READ_CHUNK_BYTES) : 0;
 
@@ -596,8 +677,13 @@ public final class UdsStorage implements Storage {
       if (!sessionClosed.compareAndSet(false, true)) {
         return;
       }
-      for (SettableApiFuture<?> pending : inflightReads) {
-        pending.setException(new IOException("BlobReadSession closed while range read was active"));
+      for (ApiFuture<?> pending : inflightReads) {
+        if (pending instanceof SettableApiFuture) {
+          ((SettableApiFuture<?>) pending)
+              .setException(new IOException("BlobReadSession closed while range read was active"));
+        } else {
+          pending.cancel(true);
+        }
       }
       inflightReads.clear();
       try {
@@ -647,6 +733,7 @@ public final class UdsStorage implements Storage {
 
     private Context.CancellableContext streamCtx;
     private Iterator<ReadChunk> chunkIterator;
+    private UdsDataPlaneClient.ObjectReadStream dpStream;
     private List<ByteString> currentSlices;
     private int sliceIndex;
     private int sliceOffset;
@@ -722,8 +809,39 @@ public final class UdsStorage implements Storage {
       }
 
       try {
-        if (chunkIterator == null) {
+        if (chunkIterator == null && dpStream == null) {
           openStream();
+        }
+
+        if (dpStream != null) {
+          long maxByLimit =
+              (endLimit == Long.MAX_VALUE) ? Long.MAX_VALUE : Math.max(0L, endLimit - position);
+          if (maxByLimit == 0L) {
+            cancelActiveStream();
+            return -1;
+          }
+          int n;
+          if (dst.remaining() > maxByLimit) {
+            int savedLimit = dst.limit();
+            dst.limit(dst.position() + (int) maxByLimit);
+            try {
+              n = dpStream.read(dst);
+            } finally {
+              dst.limit(savedLimit);
+            }
+          } else {
+            n = dpStream.read(dst);
+          }
+          if (n < 0) {
+            streamEof = true;
+            cancelActiveStream();
+            return -1;
+          }
+          position += n;
+          if (endLimit != Long.MAX_VALUE && position >= endLimit) {
+            cancelActiveStream();
+          }
+          return n;
         }
 
         int totalCopied = 0;
@@ -767,6 +885,9 @@ public final class UdsStorage implements Storage {
           }
         }
         return totalCopied;
+      } catch (IOException e) {
+        cancelActiveStream();
+        throw e;
       } catch (RuntimeException e) {
         cancelActiveStream();
         if (Status.fromThrowable(e).getCode() == Status.Code.OUT_OF_RANGE) {
@@ -777,12 +898,30 @@ public final class UdsStorage implements Storage {
       }
     }
 
-    private void openStream() {
+    private void openStream() throws IOException {
       long reqLength = (endLimit == Long.MAX_VALUE) ? -1L : (endLimit - position);
       int effectiveChunkSize =
           chunkSize > 0
               ? chunkSize
               : (reqLength > 0L ? (int) Math.min(reqLength, (long) MAX_READ_CHUNK_BYTES) : 0);
+      if (dataPlane.isActive() && (reqLength < 0L || reqLength >= dataPlane.minBytes())) {
+        long gen =
+            (blobId.getGeneration() != null && blobId.getGeneration() > 0)
+                ? blobId.getGeneration()
+                : 0L;
+        dpStream =
+            dataPlane.openObjectStream(
+                blobId.getBucket(),
+                blobId.getName(),
+                sessionManager.sessionId(),
+                position,
+                reqLength,
+                gen,
+                ifGenerationMatch,
+                transport.toProto().getNumber(),
+                effectiveChunkSize);
+        return;
+      }
       ReadObjectRequest.Builder reqB =
           ReadObjectRequest.newBuilder()
               .setBucket(blobId.getBucket())
@@ -837,12 +976,17 @@ public final class UdsStorage implements Storage {
     }
 
     private void cancelActiveStream() {
+      UdsDataPlaneClient.ObjectReadStream activeDp = this.dpStream;
+      this.dpStream = null;
       Context.CancellableContext ctx = this.streamCtx;
       this.streamCtx = null;
       this.chunkIterator = null;
       this.currentSlices = null;
       this.sliceIndex = 0;
       this.sliceOffset = 0;
+      if (activeDp != null) {
+        activeDp.close();
+      }
       if (ctx != null) {
         ctx.cancel(null);
       }
@@ -859,11 +1003,12 @@ public final class UdsStorage implements Storage {
   }
 
   /**
-   * Maximum target bytes per {@code ReadChunk} message requested on bounded range reads ({@code 16
-   * MiB} default, within {@code GcsCoreServer}'s {@code 64 MiB} max message size).
+   * Maximum target bytes per {@code ReadChunk} message requested on gRPC fallback range reads
+   * ({@code 256 KiB} cut-through default for low TTFB when the {@code <socket>.data} SHM plane is
+   * bypassed; overridable via {@code -Duds.read.chunk.bytes}).
    */
   public static final int MAX_READ_CHUNK_BYTES =
-      Integer.getInteger("uds.read.chunk.bytes", 16 * 1024 * 1024);
+      Integer.getInteger("uds.read.chunk.bytes", 256 * 1024);
 
   /**
    * Maximum payload slice per {@code WriteRequest(data)} message ({@code 4 MiB} default, matching
@@ -1022,11 +1167,26 @@ public final class UdsStorage implements Storage {
 
     int writeBuffer(ByteBuffer src) throws IOException {
       int totalWritten = 0;
-      while (src.hasRemaining()) {
-        int frameLen = Math.min(src.remaining(), WRITE_FRAME_BYTES);
-        ByteString payload = copyNextSlice(src, frameLen);
-        sendFrame(WriteRequest.newBuilder().setData(payload).build());
-        totalWritten += frameLen;
+      synchronized (sendLock) {
+        while (src.hasRemaining()) {
+          // Wait until DelayedStream is pass-through and NettyClientStream is ready so
+          // MessageFramer drains the zero-copy ByteString slice synchronously inside onNext().
+          awaitReadyOrFailed();
+          int frameLen = Math.min(src.remaining(), WRITE_FRAME_BYTES);
+          int pos = src.position();
+          ByteString payload;
+          if (src.hasArray()) {
+            payload =
+                UnsafeByteOperations.unsafeWrap(src.array(), src.arrayOffset() + pos, frameLen);
+          } else {
+            ByteBuffer dup = src.slice();
+            dup.limit(frameLen);
+            payload = UnsafeByteOperations.unsafeWrap(dup);
+          }
+          requestStream.onNext(WriteRequest.newBuilder().setData(payload).build());
+          src.position(pos + frameLen);
+          totalWritten += frameLen;
+        }
       }
       return totalWritten;
     }
@@ -1042,7 +1202,7 @@ public final class UdsStorage implements Storage {
       synchronized (flowLock) {
         while (!requestStream.isReady() && terminalError == null && !completed && !cancelled) {
           try {
-            flowLock.wait(250L);
+            flowLock.wait();
           } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             InterruptedIOException iio =
@@ -1126,20 +1286,6 @@ public final class UdsStorage implements Storage {
           requestStream.cancel(reason, null);
         }
       }
-    }
-
-    private ByteString copyNextSlice(ByteBuffer src, int len) {
-      int pos = src.position();
-      if (src.hasArray()) {
-        ByteString bs = ByteString.copyFrom(src.array(), src.arrayOffset() + pos, len);
-        src.position(pos + len);
-        return bs;
-      }
-      ByteBuffer dup = src.slice();
-      dup.limit(len);
-      ByteString bs = ByteString.copyFrom(dup);
-      src.position(pos + len);
-      return bs;
     }
   }
 

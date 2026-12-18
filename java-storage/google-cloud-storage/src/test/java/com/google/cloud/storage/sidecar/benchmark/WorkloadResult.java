@@ -263,7 +263,7 @@ public final class WorkloadResult {
     return diagnostics;
   }
 
-  /** Supplementary JVM + Rust process CPU and VmHWM snapshot captured around a workload window. */
+  /** Supplementary JVM + Rust process CPU, VmHWM, PSS, and dataplane snapshot. */
   public static final class ProcessSnapshot {
     public final long wallNanoTime;
     public final double jvmCpuSecs;
@@ -273,6 +273,10 @@ public final class WorkloadResult {
     public final int establishedTcp443;
     public final long nicRxBytes;
     public final long nicTxBytes;
+    public final long jvmPssBytes;
+    public final long rustPssBytes;
+    public final String dataPlane;
+    public final long shmLaneFallbacks;
 
     private ProcessSnapshot(
         long wallNanoTime,
@@ -282,7 +286,11 @@ public final class WorkloadResult {
         long rustVmHwmBytes,
         int establishedTcp443,
         long nicRxBytes,
-        long nicTxBytes) {
+        long nicTxBytes,
+        long jvmPssBytes,
+        long rustPssBytes,
+        String dataPlane,
+        long shmLaneFallbacks) {
       this.wallNanoTime = wallNanoTime;
       this.jvmCpuSecs = jvmCpuSecs;
       this.jvmVmHwmBytes = jvmVmHwmBytes;
@@ -291,24 +299,39 @@ public final class WorkloadResult {
       this.establishedTcp443 = establishedTcp443;
       this.nicRxBytes = nicRxBytes;
       this.nicTxBytes = nicTxBytes;
+      this.jvmPssBytes = jvmPssBytes;
+      this.rustPssBytes = rustPssBytes;
+      this.dataPlane = dataPlane;
+      this.shmLaneFallbacks = shmLaneFallbacks;
     }
 
     public static ProcessSnapshot capture(Optional<UdsStorage> udsClient, boolean resetRustPeak) {
       long wallNs = System.nanoTime();
       double jvmCpu = readJvmProcessCpuSecs();
       long jvmHwm = readProcSelfVmHwmBytes();
+      long jvmPss = readProcPssBytes("/proc/self/smaps_rollup");
       int tcp443 = countEstablishedTcp443(udsClient);
       long[] nic = readNicBytes();
       double rustCpu = 0.0;
       long rustHwm = 0L;
+      long rustPss = 0L;
+      String dataPlane = "native";
+      long laneFallbacks = 0L;
       if (udsClient != null && udsClient.isPresent()) {
         try {
           UdsStorage uds = udsClient.get();
+          dataPlane = uds.getActiveDataPlane();
+          laneFallbacks = uds.getShmLaneFallbacks();
           StatsResponse st = uds.getCoreStats(resetRustPeak);
-          // In INPROC mode, Tokio shares the JVM OS process so getProcessCpuTime() already covers
-          // both JVM and Rust threads; only add separate child-process CPU in SIDECAR mode.
+          // In INPROC mode, Tokio shares the JVM OS process so getProcessCpuTime() and
+          // /proc/self/smaps_rollup already cover both JVM and Rust threads; only add separate
+          // child-process CPU and PSS in SIDECAR mode.
           if (uds.getDriverMode() == DriverMode.SIDECAR) {
             rustCpu = st.getCpuUserSecs() + st.getCpuSysSecs();
+            OptionalLong pid = uds.getServerPid();
+            if (pid.isPresent()) {
+              rustPss = readProcPssBytes("/proc/" + pid.getAsLong() + "/smaps_rollup");
+            }
           }
           rustHwm = st.getPeakRssBytes();
         } catch (RuntimeException ignored) {
@@ -316,7 +339,18 @@ public final class WorkloadResult {
         }
       }
       return new ProcessSnapshot(
-          wallNs, jvmCpu, jvmHwm, rustCpu, rustHwm, tcp443, nic[0], nic[1]);
+          wallNs,
+          jvmCpu,
+          jvmHwm,
+          rustCpu,
+          rustHwm,
+          tcp443,
+          nic[0],
+          nic[1],
+          jvmPss,
+          rustPss,
+          dataPlane,
+          laneFallbacks);
     }
 
     /**
@@ -422,9 +456,35 @@ public final class WorkloadResult {
       }
       return 0L;
     }
+
+    /**
+     * Reads Linux Proportional Set Size ({@code Pss:}) in bytes from {@code smaps_rollup} so
+     * {@code MAP_SHARED} {@code memfd} mappings are accounted without double-counting across
+     * sidecar processes.
+     */
+    static long readProcPssBytes(String smapsRollupPath) {
+      try {
+        List<String> lines =
+            Files.readAllLines(Paths.get(smapsRollupPath), StandardCharsets.UTF_8);
+        for (String line : lines) {
+          if (line.startsWith("Pss:")) {
+            String[] parts = line.trim().split("\\s+");
+            if (parts.length >= 2) {
+              return Long.parseLong(parts[1]) * 1024L;
+            }
+          }
+        }
+      } catch (IOException | NumberFormatException ignored) {
+        // Non-Linux or unreadable /proc/<pid>/smaps_rollup.
+      }
+      return 0L;
+    }
   }
 
-  /** Supplementary per-workload process CPU-core equivalents, peak RSS, TCP:443, and NIC Gbps. */
+  /**
+   * Supplementary per-workload process CPU-core equivalents, peak RSS, PSS, data-plane mode,
+   * TCP:443, and NIC Gbps.
+   */
   public static final class DiagnosticDelta {
     public final double jvmCpuCoresUsed;
     public final double rustCpuCoresUsed;
@@ -433,6 +493,10 @@ public final class WorkloadResult {
     public final int establishedTcp443;
     public final double nicRxGbps;
     public final double nicTxGbps;
+    public final long jvmPssBytes;
+    public final long rustPssBytes;
+    public final String dataPlane;
+    public final long shmLaneFallbacks;
 
     public DiagnosticDelta(
         double jvmCpuCoresUsed,
@@ -450,6 +514,32 @@ public final class WorkloadResult {
         int establishedTcp443,
         double nicRxGbps,
         double nicTxGbps) {
+      this(
+          jvmCpuCoresUsed,
+          rustCpuCoresUsed,
+          jvmPeakRssBytes,
+          rustPeakRssBytes,
+          establishedTcp443,
+          nicRxGbps,
+          nicTxGbps,
+          0L,
+          0L,
+          "native",
+          0L);
+    }
+
+    public DiagnosticDelta(
+        double jvmCpuCoresUsed,
+        double rustCpuCoresUsed,
+        long jvmPeakRssBytes,
+        long rustPeakRssBytes,
+        int establishedTcp443,
+        double nicRxGbps,
+        double nicTxGbps,
+        long jvmPssBytes,
+        long rustPssBytes,
+        String dataPlane,
+        long shmLaneFallbacks) {
       this.jvmCpuCoresUsed = jvmCpuCoresUsed;
       this.rustCpuCoresUsed = rustCpuCoresUsed;
       this.jvmPeakRssBytes = jvmPeakRssBytes;
@@ -457,6 +547,10 @@ public final class WorkloadResult {
       this.establishedTcp443 = establishedTcp443;
       this.nicRxGbps = nicRxGbps;
       this.nicTxGbps = nicTxGbps;
+      this.jvmPssBytes = jvmPssBytes;
+      this.rustPssBytes = rustPssBytes;
+      this.dataPlane = dataPlane;
+      this.shmLaneFallbacks = shmLaneFallbacks;
     }
 
     public static DiagnosticDelta between(ProcessSnapshot before, ProcessSnapshot after) {
@@ -475,6 +569,9 @@ public final class WorkloadResult {
           Math.max(0.0, (after.nicRxBytes - before.nicRxBytes) * 8.0 / elapsedSec / 1e9);
       double txGbps =
           Math.max(0.0, (after.nicTxBytes - before.nicTxBytes) * 8.0 / elapsedSec / 1e9);
+      long jvmPss = Math.max(before.jvmPssBytes, after.jvmPssBytes);
+      long rustPss = Math.max(before.rustPssBytes, after.rustPssBytes);
+      long laneFallbacks = Math.max(0L, after.shmLaneFallbacks - before.shmLaneFallbacks);
       return new DiagnosticDelta(
           jvmCores,
           rustCores,
@@ -482,7 +579,11 @@ public final class WorkloadResult {
           after.rustVmHwmBytes,
           tcp443,
           rxGbps,
-          txGbps);
+          txGbps,
+          jvmPss,
+          rustPss,
+          after.dataPlane,
+          laneFallbacks);
     }
   }
 }

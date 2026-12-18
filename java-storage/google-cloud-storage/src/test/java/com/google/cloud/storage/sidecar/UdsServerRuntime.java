@@ -50,7 +50,10 @@ public interface UdsServerRuntime extends AutoCloseable {
     return "/tmp/gcs-uds-" + pidPart + "-" + shortUuid + ".sock";
   }
 
-  /** Best-effort removal of both {@code <socketPath>} and its companion {@code <socketPath>.shm}. */
+  /**
+   * Best-effort removal of {@code <socketPath>} and its companions {@code <socketPath>.shm} and
+   * {@code <socketPath>.data}.
+   */
   static void unlinkSocketFiles(String socketPath) {
     if (socketPath == null || socketPath.isEmpty() || socketPath.startsWith("@")) {
       return;
@@ -64,6 +67,11 @@ public interface UdsServerRuntime extends AutoCloseable {
       Files.deleteIfExists(Paths.get(socketPath + ".shm"));
     } catch (IOException ignored) {
       // Best-effort companion shared-memory socket cleanup.
+    }
+    try {
+      Files.deleteIfExists(Paths.get(socketPath + ".data"));
+    } catch (IOException ignored) {
+      // Best-effort companion binary data-plane socket cleanup.
     }
   }
 }
